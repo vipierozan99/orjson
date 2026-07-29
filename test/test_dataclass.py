@@ -300,3 +300,106 @@ class TestAbstractDataclass:
     def test_dataclass_abc(self):
         obj = ConcreteAbc(1.0)
         assert orjson.dumps(obj) == b'{"attr":1.0}'
+
+
+@dataclass(slots=True)
+class SlottedBase:
+    a: int
+
+
+@dataclass
+class DictSubclass(SlottedBase):
+    b: int
+
+
+@dataclass(slots=True)
+class SlottedSubclass(SlottedBase):
+    b: int
+
+
+@dataclass(slots=True)
+class UnsetSlotDataclass:
+    p: str
+    q: int
+
+
+class TestDataclassTypecache:
+    """
+    ADR-0001/0002/0003: quiet probe, cached field roster, per-field read
+    strategies (slot offset / instance dict / getattr).
+    """
+
+    def test_dataclass_slotted_base_nonslotted_subclass(self):
+        """
+        A non-slotted dataclass subclassing a slotted dataclass base must
+        not silently drop the base's fields (previously dropped because the
+        instance's own __dict__, which only has "b", was used as the fast
+        path with no awareness of the base's slotted field "a").
+        """
+        obj = DictSubclass(a=1, b=2)
+        assert asdict(obj) == {"a": 1, "b": 2}
+        assert orjson.dumps(obj) == b'{"a":1,"b":2}'
+
+    def test_dataclass_slotted_base_slotted_subclass(self):
+        """
+        Control: both slotted, fields resolved across the MRO via
+        _PyType_Lookup with no special-casing.
+        """
+        obj = SlottedSubclass(a=1, b=2)
+        assert asdict(obj) == {"a": 1, "b": 2}
+        assert orjson.dumps(obj) == b'{"a":1,"b":2}'
+
+    def test_dataclass_unset_slot_raises(self):
+        """
+        An unset slot (e.g. via object.__new__, bypassing __init__) must
+        raise, chaining the underlying AttributeError, rather than
+        serializing as `null`.
+        """
+        obj = object.__new__(UnsetSlotDataclass)
+        with pytest.raises(orjson.JSONEncodeError) as exc_info:
+            orjson.dumps(obj)
+        assert isinstance(exc_info.value.__cause__, AttributeError)
+
+    def test_dataclass_roster_cache_repeated_calls(self):
+        """
+        The cached roster must produce identical output across repeated
+        calls on the same type (exercises the cache-hit path, not just the
+        first cold build).
+        """
+        obj = Slotsdataclass("a", 1, "c", "d")
+        expected = orjson.dumps(obj)
+        for _ in range(50):
+            assert orjson.dumps(Slotsdataclass("a", 1, "c", "d")) == expected
+
+    def test_dataclass_roster_invalidated_on_mutation(self):
+        """
+        tp_version_tag is the cache key: mutating the class (here, shadowing
+        a slot field with a property) must invalidate the cached roster so
+        the next dumps() reflects the new class shape rather than a stale
+        SlotOffset read.
+        """
+
+        @dataclass(slots=True)
+        class Mutable:
+            a: int
+            b: int
+
+        obj = Mutable(1, 2)
+        assert orjson.dumps(obj) == b'{"a":1,"b":2}'  # warm the cache
+
+        Mutable.a = property(lambda self: 999)
+        try:
+            assert orjson.dumps(obj) == b'{"a":999,"b":2}'
+        finally:
+            del Mutable.a
+
+    def test_dataclass_mixed_slots_and_dict_field_values(self):
+        """
+        Same shape as the inheritance-defect fixture, checked with distinct
+        per-instance values to confirm both the slot-backed and dict-backed
+        fields are read correctly (not just structurally present).
+        """
+        one = DictSubclass(a=10, b=20)
+        two = DictSubclass(a=30, b=40)
+        assert orjson.dumps(one) == b'{"a":10,"b":20}'
+        assert orjson.dumps(two) == b'{"a":30,"b":40}'

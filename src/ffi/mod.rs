@@ -127,3 +127,15 @@ pub(crate) use pyo3_ffi::PyModule_Add;
 #[cfg(Py_3_13)]
 #[allow(unused_imports)]
 pub(crate) use pyo3_ffi::{Py_MOD_GIL_USED, Py_mod_gil};
+
+#[cfg(Py_3_11)]
+#[allow(unused_imports)]
+pub(crate) use pyo3_ffi::Py_TPFLAGS_MANAGED_DICT;
+
+#[allow(unused_imports)]
+pub(crate) use pyo3_ffi::{
+    Py_T_OBJECT_EX, PyDict_GetItemWithError, PyExc_AttributeError, PyMemberDef, PyMemberDescrObject,
+};
+
+#[cfg(CPython)]
+pub(crate) use pyo3_ffi::PyMemberDescr_Type;

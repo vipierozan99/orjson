@@ -13,6 +13,7 @@ mod none;
 mod numpy;
 mod pybool;
 mod pyenum;
+mod typecache;
 mod unicode;
 mod uuid;
 

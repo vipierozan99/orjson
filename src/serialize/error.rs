@@ -7,6 +7,7 @@ use core::ptr::NonNull;
 
 pub(crate) enum SerializeError {
     DatetimeLibraryUnsupported,
+    DataclassFieldUnset,
     DefaultRecursionLimit,
     Integer53Bits,
     Integer64Bits,
@@ -34,6 +35,9 @@ impl core::fmt::Display for SerializeError {
                 f,
                 "datetime's timezone library is not supported: use datetime.timezone.utc, pendulum, pytz, or dateutil"
             ),
+            SerializeError::DataclassFieldUnset => {
+                write!(f, "dataclass field is not set")
+            }
             SerializeError::DefaultRecursionLimit => {
                 write!(f, "default serializer exceeds recursion limit")
             }

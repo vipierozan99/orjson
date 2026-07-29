@@ -320,4 +320,15 @@ unsafe extern "C" {
         little_endian: core::ffi::c_int,
         is_signed: core::ffi::c_int,
     ) -> core::ffi::c_int;
+
+    // Private CPython API (`Objects/typeobject.c`). Used by ADR-0003 (Datum)
+    // to classify a dataclass field as slot/dict/descriptor-backed once per
+    // cached roster build, mirroring what `_PyType_Lookup` already does
+    // internally for every `LOAD_ATTR`/`getattr` on the fallback path today.
+    // Returns a borrowed reference, or NULL without setting an exception.
+    #[cfg(CPython)]
+    pub(crate) fn _PyType_Lookup(
+        type_: *mut pyo3_ffi::PyTypeObject,
+        name: *mut pyo3_ffi::PyObject,
+    ) -> *mut pyo3_ffi::PyObject;
 }
