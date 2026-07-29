@@ -29,8 +29,26 @@ class Object:
     members: list[Member]
 
 
+@dataclasses.dataclass(slots=True)
+class MemberSlots:
+    id: int
+    active: bool
+
+
+@dataclasses.dataclass(slots=True)
+class ObjectSlots:
+    id: int
+    name: str
+    members: list[MemberSlots]
+
+
 objects_as_dataclass = [
     Object(i, str(i) * 3, [Member(j, True) for j in range(10)])
+    for i in range(100000, 102000)
+]
+
+objects_as_slotted_dataclass = [
+    ObjectSlots(i, str(i) * 3, [MemberSlots(j, True) for j in range(10)])
     for i in range(100000, 102000)
 ]
 
@@ -46,7 +64,14 @@ def default(__obj):
         return dataclasses.asdict(__obj)
 
 
-headers = ("Library", "dict (ms)", "dataclass (ms)", "vs. orjson")
+headers = (
+    "Library",
+    "dict (ms)",
+    "dataclass (ms)",
+    "slotted dataclass (ms)",
+    "dataclass x",
+    "slotted x",
+)
 
 LIBRARIES = ("orjson", "json")
 
@@ -70,6 +95,12 @@ for lib_name in LIBRARIES:
             lambda: json.dumps(objects_as_dataclass, default=default).encode("utf-8"),
             number=ITERATIONS,
         )
+        as_slotted = timeit(
+            lambda: json.dumps(
+                objects_as_slotted_dataclass, default=default
+            ).encode("utf-8"),
+            number=ITERATIONS,
+        )
     elif lib_name == "orjson":
         as_dict = timeit(lambda: orjson.dumps(objects_as_dict), number=ITERATIONS)
         as_dataclass = timeit(
@@ -80,26 +111,38 @@ for lib_name in LIBRARIES:
             ),
             number=ITERATIONS,
         )
+        as_slotted = timeit(
+            lambda: orjson.dumps(
+                objects_as_slotted_dataclass,
+                None,
+                orjson.OPT_SERIALIZE_DATACLASS,
+            ),
+            number=ITERATIONS,
+        )
         orjson_as_dataclass = per_iter_latency(as_dataclass)
+        orjson_as_slotted = per_iter_latency(as_slotted)
     else:
         raise NotImplementedError
 
     as_dict = per_iter_latency(as_dict)
     as_dataclass = per_iter_latency(as_dataclass)
+    as_slotted = per_iter_latency(as_slotted)
 
     if lib_name == "orjson":
-        compared_to_orjson = 1
-    elif as_dataclass:
-        compared_to_orjson = int(as_dataclass / orjson_as_dataclass)
+        dataclass_x = 1
+        slotted_x = 1
     else:
-        compared_to_orjson = None
+        dataclass_x = int(as_dataclass / orjson_as_dataclass) if as_dataclass else None
+        slotted_x = int(as_slotted / orjson_as_slotted) if as_slotted else None
 
     table.append(
         (
             lib_name,
             f"{as_dict:,.2f}" if as_dict else "",
             f"{as_dataclass:,.2f}" if as_dataclass else "",
-            f"{compared_to_orjson:d}" if compared_to_orjson else "",
+            f"{as_slotted:,.2f}" if as_slotted else "",
+            f"{dataclass_x:d}" if dataclass_x else "",
+            f"{slotted_x:d}" if slotted_x else "",
         ),
     )
 
