@@ -2,6 +2,7 @@
 # Copyright ijl (2019-2026)
 
 import abc
+import dataclasses
 import uuid
 from dataclasses import InitVar, asdict, dataclass, field
 from enum import Enum
@@ -472,3 +473,168 @@ class TestDataclassConvergedRoster:
         assert obj.__dict__ == {"c": 3, "a": 1, "b": 2}
         assert list(asdict(obj).keys()) == ["a", "b", "c"]
         assert orjson.dumps(obj) == b'{"a":1,"b":2,"c":3}'
+
+
+@dataclass
+class DictBase:
+    pass  # no __slots__ -> instances (and subclass instances) get __dict__
+
+
+@dataclass(slots=True)
+class SlottedChildOfDictBase(DictBase):
+    x: int
+
+
+@dataclass
+class ExplicitSlotsAndDict:
+    # '__dict__' included in __slots__: 'a' is slot-backed, but the class
+    # still gets an instance __dict__ for anything else -- no inheritance
+    # involved, unlike the other mixed-shape fixtures.
+    __slots__ = ("__dict__", "a")
+    a: int
+    b: int
+
+
+@dataclass(slots=True)
+class Level1Slotted:
+    a: int
+
+
+@dataclass
+class Level2Dict(Level1Slotted):
+    b: int
+
+
+@dataclass(slots=True)
+class Level3Slotted(Level2Dict):
+    c: int
+
+
+class TestDataclassMixedSlotsAndDict:
+    """
+    Every combination of __slots__ and instance __dict__ that dataclasses
+    can actually produce: slotted base already covered elsewhere
+    (SlottedBase/DictSubclass), these cover the remaining shapes.
+    """
+
+    def test_dataclass_dict_base_slotted_subclass(self):
+        """
+        Mirror of the slotted-base/non-slotted-subclass fixture: a
+        non-slotted base still gives the subclass an instance __dict__
+        even though the subclass itself declares __slots__ for its own
+        field. The subclass's own field must still be slot-backed and
+        read correctly alongside the inherited dict.
+        """
+        obj = SlottedChildOfDictBase(x=5)
+        assert asdict(obj) == {"x": 5}
+        assert orjson.dumps(obj) == b'{"x":5}'
+        assert "__dict__" in dir(obj)  # inherited from DictBase
+
+    def test_dataclass_explicit_dict_slot_same_class(self):
+        """
+        A single class (no inheritance) with '__dict__' explicitly listed
+        in __slots__: one field is slot-backed (SlotOffset), the other has
+        no class-level binding at all and is instance-dict-backed
+        (InstanceDict), both resolved on the same, non-subclassed type.
+        """
+        obj = ExplicitSlotsAndDict(a=1, b=2)
+        assert asdict(obj) == {"a": 1, "b": 2}
+        assert orjson.dumps(obj) == b'{"a":1,"b":2}'
+        assert obj.__dict__ == {"b": 2}
+
+    def test_dataclass_three_level_alternating_slots_and_dict(self):
+        """
+        Slotted -> non-slotted -> slotted, three levels deep: exercises
+        field resolution (_PyType_Lookup) across more than a two-level MRO,
+        with the middle, dict-owning level's field read via InstanceDict
+        and the two slotted levels' fields read via SlotOffset.
+        """
+        obj = Level3Slotted(a=1, b=2, c=3)
+        assert asdict(obj) == {"a": 1, "b": 2, "c": 3}
+        assert orjson.dumps(obj) == orjson.dumps(asdict(obj))
+        assert orjson.dumps(obj) == b'{"a":1,"b":2,"c":3}'
+
+
+@dataclass
+class SometimesSetInPostInit:
+    a: int
+    b: str = field(default="class_default", init=False)
+
+    def __post_init__(self):
+        if self.a > 0:
+            self.b = "instance_value"
+
+
+class TestDataclassGetattrStrategy:
+    """
+    The Getattr read strategy (a field with a class-level binding that is
+    not a member_descriptor) must dynamically prefer the instance's own
+    value over the class default when both exist, and fall back to the
+    class default when the instance never got one -- this is precisely why
+    it cannot be resolved once at roster-build time.
+    """
+
+    def test_dataclass_getattr_instance_value_present(self):
+        obj = SometimesSetInPostInit(1)
+        assert obj.__dict__ == {"a": 1, "b": "instance_value"}
+        assert orjson.dumps(obj) == b'{"a":1,"b":"instance_value"}'
+
+    def test_dataclass_getattr_falls_back_to_class_default(self):
+        obj = SometimesSetInPostInit(-1)
+        assert obj.__dict__ == {"a": -1}
+        assert orjson.dumps(obj) == b'{"a":-1,"b":"class_default"}'
+
+
+@dataclass(slots=True)
+class SlottedRecursive:
+    name: str
+    sub: Optional["SlottedRecursive"]
+
+
+class TestDataclassSlottedRecursion:
+    """
+    Recursion-limit and circular-reference detection are implemented once,
+    shared by every dataclass regardless of read strategy -- but slotted
+    dataclasses read fields through raw pointer offsets, not attribute
+    lookups, so a dedicated regression guards against a future change that
+    reintroduces a separate fast path skipping this check for them.
+    """
+
+    def test_dataclass_slotted_recursive(self):
+        obj = SlottedRecursive("a", SlottedRecursive("b", None))
+        assert orjson.dumps(obj) == b'{"name":"a","sub":{"name":"b","sub":null}}'
+
+    def test_dataclass_slotted_circular(self):
+        obj1 = SlottedRecursive("a", None)
+        obj2 = SlottedRecursive("b", obj1)
+        obj1.sub = obj2
+        with pytest.raises(orjson.JSONEncodeError):
+            orjson.dumps(obj1)
+
+
+class TestDataclassFieldNameSoundness:
+    """
+    FieldEntry::key precomputes the JSON key bytes unescaped, on the
+    invariant that a Python identifier can never contain '"', '\\', or a
+    control character. This locks that invariant in: dataclasses generates
+    __init__ (and friends) by exec()-ing literal source text with the field
+    name spliced in as a bare identifier, so a non-identifier name fails at
+    class-creation time with a SyntaxError, not something reachable via a
+    working dataclass instance -- confirmed here for both make_dataclass's
+    explicit check and a raw __annotations__ forgery that bypasses it.
+    """
+
+    def test_make_dataclass_rejects_non_identifier_field_name(self):
+        with pytest.raises(TypeError):
+            dataclasses.make_dataclass(
+                "X",
+                [('bad"name', int)],
+            )
+
+    def test_forged_annotations_with_non_identifier_name_fails_at_creation(self):
+        class Z:
+            pass
+
+        Z.__annotations__ = {'bad"name': int}
+        with pytest.raises(SyntaxError):
+            dataclasses.dataclass(Z)
