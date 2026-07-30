@@ -482,8 +482,14 @@ where
         unreachable!();
     }
 
-    fn serialize_bytes(self, _value: &[u8]) -> Result<()> {
-        unreachable!();
+    fn serialize_bytes(self, value: &[u8]) -> Result<()> {
+        // A pre-escaped, already-quoted JSON key token (ADR-0002): written
+        // verbatim, skipping the escape scan every other string key pays.
+        self.ser.writer.reserve(value.len() + 32);
+        unsafe {
+            self.ser.writer.put_slice(value);
+        }
+        Ok(())
     }
 
     fn serialize_unit(self) -> Result<()> {
