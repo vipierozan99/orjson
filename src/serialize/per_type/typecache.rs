@@ -1,35 +1,34 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright ijl (2026)
 
-//! ADR-0001 (Quiet Probe) + ADR-0002 (Muster) + ADR-0003 (Datum).
+//! ADR-0002 (Muster) + ADR-0003 (Datum), converged per ADR-0003's own
+//! deferred note: every dataclass, slotted or not, is now serialized from
+//! this cached field roster rather than splitting between a `__dict__`-
+//! iterating fast path and a roster-backed fallback.
 //!
-//! A per-type cache of the dataclass fast/fallback routing decision and (for
-//! the fallback case) its field roster, keyed on the type's
-//! `tp_version_tag` so it is invalidated for free whenever the class (or any
-//! of its bases) is mutated: `PyType_Modified()` zeroes `tp_version_tag`,
-//! and zero is treated as "unversioned/invalidated" and never matches a
-//! cache entry.
+//! That convergence is a correctness fix, not just a simplification: the
+//! old dict-iterating path derived the field set from the instance's
+//! `__dict__`, which is not equivalent to `dataclasses.fields()` --
+//! `field(init=False)` values that live on the class and never enter the
+//! instance dict were silently omitted, and any non-underscore instance
+//! attribute that was not a declared field leaked into the output. Driving
+//! every dataclass off `__dataclass_fields__` fixes both as a side effect.
 //!
-//! Folding the routing decision (does this type have an instance `__dict__`
-//! anywhere in its MRO with no `__slots__` anywhere either) into the same
-//! version-tag-keyed cache as the roster avoids recomputing it -- an MRO
-//! walk with a dict lookup per level -- on every single `dumps()` call, for
-//! every dataclass, slotted or not. There used to be two cache-shaped
-//! lookups per object (the routing check, then the roster lookup); now
-//! there is one.
+//! The roster is a per-type cache keyed on the type's `tp_version_tag`, so
+//! it is invalidated for free whenever the class (or any of its bases) is
+//! mutated: `PyType_Modified()` zeroes `tp_version_tag`, and zero is treated
+//! as "unversioned/invalidated" and never matches a cache entry.
 //!
 //! Each field additionally carries a [`ReadStrategy`], resolved once per
-//! roster build by a single `_PyType_Lookup` per field (ADR-0003). This
-//! replaces the per-call `__dataclass_fields__` walk, `_field_type` lookup
-//! and generic `PyObject_GetAttr` with a cached plan: a direct slot read for
-//! `__slots__`-declared fields, a direct instance-dict read for fields with
-//! no class-level binding anywhere in the MRO, and `PyObject_GetAttr` only
-//! for the remainder (properties, plain class attributes, custom
-//! descriptors).
+//! roster build by a single `_PyType_Lookup` per field (ADR-0003): a direct
+//! slot read for `__slots__`-declared fields, a direct instance-dict read
+//! for fields with no class-level binding anywhere in the MRO, and
+//! `PyObject_GetAttr` only for the remainder (properties, plain class
+//! attributes, custom descriptors, and `init=False` class-level defaults).
 
 use crate::ffi::{PyMemberDescrObject, PyObject, PyTypeObject};
-use crate::typeref::{DATACLASS_FIELDS_STR, FIELD_TYPE, FIELD_TYPE_STR, SLOTS_STR};
-use crate::util::{isize_to_usize, usize_to_isize};
+use crate::typeref::{DATACLASS_FIELDS_STR, FIELD_TYPE, FIELD_TYPE_STR};
+use crate::util::isize_to_usize;
 
 use core::ptr::null_mut;
 
@@ -64,20 +63,10 @@ pub(crate) struct FieldEntry {
     pub read: ReadStrategy,
 }
 
-/// The cached fast/fallback routing decision for a concrete type.
-pub(crate) enum Route {
-    /// No `__slots__` anywhere in the MRO and an instance `__dict__`
-    /// exists: serialize directly off that dict (`DataclassFastSerializer`).
-    Fast,
-    /// Missing an instance `__dict__`, or `__slots__` declared somewhere in
-    /// the MRO (ADR-0001/0003): serialize field-by-field from the roster.
-    Fallback(Box<[FieldEntry]>),
-}
-
 struct CacheEntry {
     ty: *mut PyTypeObject,
     version: u32,
-    route: Route,
+    fields: Box<[FieldEntry]>,
 }
 
 // SAFETY: entries are only ever read/written while holding the GIL, or (on
@@ -110,91 +99,44 @@ static mut CACHE: [Option<CacheEntry>; CACHE_LEN] = [const { None }; CACHE_LEN];
 static CACHE: std::sync::Mutex<[Option<CacheEntry>; CACHE_LEN]> =
     std::sync::Mutex::new([const { None }; CACHE_LEN]);
 
-/// Look up (building and installing if necessary) the routing decision for
+/// Look up (building and installing if necessary) the field roster for
 /// `ty`, and hand it to `f`. `ty` must be a valid, live `PyTypeObject` for
 /// the duration of this call (true of any concrete type of an object
 /// currently being serialized).
 #[cfg(not(Py_GIL_DISABLED))]
-pub(crate) fn with_route<R>(ty: *mut PyTypeObject, f: impl FnOnce(&Route) -> R) -> R {
+pub(crate) fn with_fields<R>(ty: *mut PyTypeObject, f: impl FnOnce(&[FieldEntry]) -> R) -> R {
     unsafe {
         let version = (*ty).tp_version_tag;
         let idx = cache_index(ty);
         let slot = &raw mut CACHE[idx];
         if !fresh(&*slot, ty, version) {
             cold_path!();
-            *slot = Some(build_route(ty));
+            *slot = Some(build_entry(ty));
         }
-        f(&(*slot).as_ref().unwrap_unchecked().route)
+        f(&(*slot).as_ref().unwrap_unchecked().fields)
     }
 }
 
 #[cfg(Py_GIL_DISABLED)]
-pub(crate) fn with_route<R>(ty: *mut PyTypeObject, f: impl FnOnce(&Route) -> R) -> R {
+pub(crate) fn with_fields<R>(ty: *mut PyTypeObject, f: impl FnOnce(&[FieldEntry]) -> R) -> R {
     let version = unsafe { (*ty).tp_version_tag };
     let mut cache = CACHE.lock().unwrap();
     let idx = cache_index(ty);
     if !fresh(&cache[idx], ty, version) {
         cold_path!();
-        cache[idx] = Some(unsafe { build_route(ty) });
+        cache[idx] = Some(unsafe { build_entry(ty) });
     }
-    f(&cache[idx].as_ref().unwrap().route)
+    f(&cache[idx].as_ref().unwrap().fields)
 }
 
-// ADR-0001 (Quiet Probe): whether instances of `ob_type` carry a `__dict__`,
-// read from the type's own layout rather than probed via attribute lookup.
-// `Py_TPFLAGS_MANAGED_DICT` (3.11+) covers types whose dict is lazily
-// materialized out-of-line, where `tp_dictoffset` alone is 0.
-#[cfg(Py_3_11)]
-#[inline(always)]
-unsafe fn has_instance_dict(ob_type: *mut PyTypeObject) -> bool {
-    unsafe {
-        (*ob_type).tp_dictoffset != 0
-            || is_subclass_by_flag!(
-                crate::ffi::PyType_GetFlags(ob_type),
-                Py_TPFLAGS_MANAGED_DICT
-            )
-    }
-}
-
-#[cfg(not(Py_3_11))]
-#[inline(always)]
-unsafe fn has_instance_dict(ob_type: *mut PyTypeObject) -> bool {
-    unsafe { (*ob_type).tp_dictoffset != 0 }
-}
-
-// ADR-0003 (Datum): whether *any* type in `ob_type`'s MRO declares its own
-// `__slots__`, not just `ob_type` itself. A single-level check (the type's
-// own dict only) misses a non-slotted subclass of a slotted dataclass base
-// -- such an instance still has an ordinary `__dict__` (inherited from the
-// non-slotted leaf), so the single-level check would route it to the dict
-// fast path, which silently drops every field the base declared as a slot.
-// Routing it to the roster-backed fallback instead is what makes that fixed:
-// `_PyType_Lookup` (in `classify`) walks the same MRO to resolve each field
-// correctly regardless of which class in the hierarchy owns it.
-unsafe fn mro_has_slots(ob_type: *mut PyTypeObject) -> bool {
-    unsafe {
-        let mro = (*ob_type).tp_mro;
-        let len = isize_to_usize(ffi!(Py_SIZE(mro)));
-        for i in 0..len {
-            let base =
-                crate::ffi::PyTuple_GET_ITEM(mro, usize_to_isize(i)).cast::<PyTypeObject>();
-            if pydict_contains!(base, SLOTS_STR) {
-                return true;
-            }
-        }
-        false
-    }
-}
-
-unsafe fn build_route(ty: *mut PyTypeObject) -> CacheEntry {
+unsafe fn build_entry(ty: *mut PyTypeObject) -> CacheEntry {
     unsafe {
         let version = (*ty).tp_version_tag;
-        let route = if !has_instance_dict(ty) || mro_has_slots(ty) {
-            Route::Fallback(collect_fields(ty))
-        } else {
-            Route::Fast
-        };
-        CacheEntry { ty, version, route }
+        CacheEntry {
+            ty,
+            version,
+            fields: collect_fields(ty),
+        }
     }
 }
 
@@ -233,7 +175,10 @@ unsafe fn classify(ty: *mut PyTypeObject, name: *mut PyObject) -> ReadStrategy {
 /// today's per-call fallback work, performed once per (type, version).
 unsafe fn collect_fields(ty: *mut PyTypeObject) -> Box<[FieldEntry]> {
     unsafe {
-        let fields_dict = ffi!(PyObject_GetAttr(ty.cast::<PyObject>(), DATACLASS_FIELDS_STR));
+        let fields_dict = ffi!(PyObject_GetAttr(
+            ty.cast::<PyObject>(),
+            DATACLASS_FIELDS_STR
+        ));
         debug_assert!(!fields_dict.is_null());
         ffi!(Py_DECREF(fields_dict));
         let len = isize_to_usize(ffi!(Py_SIZE(fields_dict)));
@@ -243,7 +188,12 @@ unsafe fn collect_fields(ty: *mut PyTypeObject) -> Box<[FieldEntry]> {
         let mut pos = 0;
         let mut next_key: *mut PyObject = null_mut();
         let mut next_value: *mut PyObject = null_mut();
-        crate::ffi::PyDict_Next(fields_dict, &raw mut pos, &raw mut next_key, &raw mut next_value);
+        crate::ffi::PyDict_Next(
+            fields_dict,
+            &raw mut pos,
+            &raw mut next_key,
+            &raw mut next_value,
+        );
 
         for _ in 0..len {
             let attr = next_key;

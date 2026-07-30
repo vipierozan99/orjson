@@ -403,3 +403,72 @@ class TestDataclassTypecache:
         two = DictSubclass(a=30, b=40)
         assert orjson.dumps(one) == b'{"a":10,"b":20}'
         assert orjson.dumps(two) == b'{"a":30,"b":40}'
+
+
+@dataclass
+class InitFalseDefault:
+    a: int
+    b: str = field(default="unset", init=False)
+
+
+@dataclass
+class LeaksExtraAttribute:
+    a: int
+
+    def __post_init__(self):
+        self.extra = "leaked"
+
+
+@dataclass
+class OutOfOrderInit:
+    a: int
+    b: int
+    c: int
+
+    def __init__(self, a, b, c):
+        # assigns out of declared field order
+        self.c = c
+        self.a = a
+        self.b = b
+
+
+class TestDataclassConvergedRoster:
+    """
+    Every dataclass (slotted or not) is now serialized from the same
+    __dataclass_fields__-driven roster (ADR-0003's deferred convergence),
+    rather than non-slotted dataclasses using a separate __dict__-iterating
+    fast path. These are the correctness fixes that convergence enables.
+    """
+
+    def test_dataclass_init_false_default_not_dropped(self):
+        """
+        Regression for #605: a field(init=False) whose default lives on the
+        class and is never assigned to the instance must still appear,
+        matching asdict() -- the old __dict__-driven fast path silently
+        omitted it for non-slotted dataclasses.
+        """
+        obj = InitFalseDefault(1)
+        assert asdict(obj) == {"a": 1, "b": "unset"}
+        assert orjson.dumps(obj) == b'{"a":1,"b":"unset"}'
+
+    def test_dataclass_non_field_attribute_not_leaked(self):
+        """
+        Regression for #83: a non-underscore instance attribute that is not
+        a declared dataclass field must not appear in the output, even for
+        a non-slotted dataclass (the old fast path only filtered by leading
+        underscore, not by field membership).
+        """
+        obj = LeaksExtraAttribute(1)
+        assert obj.__dict__ == {"a": 1, "extra": "leaked"}
+        assert orjson.dumps(obj) == b'{"a":1}'
+
+    def test_dataclass_key_order_matches_declaration_not_init_order(self):
+        """
+        Output key order follows dataclasses.fields() declaration order,
+        not instance __dict__ insertion order -- matching asdict() even
+        when a hand-written __init__ assigns attributes out of order.
+        """
+        obj = OutOfOrderInit(1, 2, 3)
+        assert obj.__dict__ == {"c": 3, "a": 1, "b": 2}
+        assert list(asdict(obj).keys()) == ["a", "b", "c"]
+        assert orjson.dumps(obj) == b'{"a":1,"b":2,"c":3}'
