@@ -161,14 +161,32 @@ impl Serialize for DataclassGenericSerializer<'_> {
             err!(SerializeError::RecursionLimit)
         }
         let ob_type = unsafe { crate::ffi::PyObject_Type(self.previous.ptr) };
-        typecache::with_fields(ob_type, |fields| {
+        let state = self.previous.state.copy_for_recursive_call();
+        // Non-free-threaded builds skip the callback indirection entirely:
+        // the cache is a plain static array under the GIL, so there is
+        // nothing a closure needs to keep alive on the caller's behalf.
+        #[cfg(not(Py_GIL_DISABLED))]
+        {
+            let fields = typecache::fields_for(ob_type);
             serialize_from_roster(
                 self.previous.ptr,
                 fields,
-                self.previous.state.copy_for_recursive_call(),
+                state,
                 self.previous.default,
                 serializer,
             )
-        })
+        }
+        #[cfg(Py_GIL_DISABLED)]
+        {
+            typecache::with_fields(ob_type, |fields| {
+                serialize_from_roster(
+                    self.previous.ptr,
+                    fields,
+                    state,
+                    self.previous.default,
+                    serializer,
+                )
+            })
+        }
     }
 }

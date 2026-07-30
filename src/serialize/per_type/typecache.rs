@@ -100,23 +100,30 @@ static CACHE: std::sync::Mutex<[Option<CacheEntry>; CACHE_LEN]> =
     std::sync::Mutex::new([const { None }; CACHE_LEN]);
 
 /// Look up (building and installing if necessary) the field roster for
-/// `ty`, and hand it to `f`. `ty` must be a valid, live `PyTypeObject` for
-/// the duration of this call (true of any concrete type of an object
-/// currently being serialized).
+/// `ty` and return it directly. `ty` must be a valid, live `PyTypeObject`
+/// for the duration of the returned slice's use (true of any concrete type
+/// of an object currently being serialized). No callback indirection: under
+/// the GIL, the cache is a plain static array, so there is nothing a
+/// closure would need to keep held for the caller.
 #[cfg(not(Py_GIL_DISABLED))]
-pub(crate) fn with_fields<R>(ty: *mut PyTypeObject, f: impl FnOnce(&[FieldEntry]) -> R) -> R {
+pub(crate) fn fields_for(ty: *mut PyTypeObject) -> &'static [FieldEntry] {
     unsafe {
         let version = (*ty).tp_version_tag;
         let idx = cache_index(ty);
-        let slot = &raw mut CACHE[idx];
+        assume!(idx < CACHE_LEN);
+        let slot = &raw mut *CACHE.get_unchecked_mut(idx);
         if !fresh(&*slot, ty, version) {
             cold_path!();
             *slot = Some(build_entry(ty));
         }
-        f(&(*slot).as_ref().unwrap_unchecked().fields)
+        &(*slot).as_ref().unwrap_unchecked().fields
     }
 }
 
+/// Look up (building and installing if necessary) the field roster for
+/// `ty`, and hand it to `f`. Free-threaded builds only: the cache is
+/// mutex-guarded, so the roster can only be handed out for the duration of
+/// a callback that keeps the guard alive.
 #[cfg(Py_GIL_DISABLED)]
 pub(crate) fn with_fields<R>(ty: *mut PyTypeObject, f: impl FnOnce(&[FieldEntry]) -> R) -> R {
     let version = unsafe { (*ty).tp_version_tag };
